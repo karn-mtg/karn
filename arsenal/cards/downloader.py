@@ -1,3 +1,4 @@
+import gzip
 import json
 import time
 from pathlib import Path
@@ -7,6 +8,54 @@ import httpx
 from arsenal.cards.config import SCRYFALL_BULK_API, SCRYFALL_BULK_JSON, SCRYFALL_DEFAULT_CARDS_JSON
 
 CACHE_MAX_AGE_SECONDS = 86400  # 24 hours
+
+
+def _resolve_bulk_entry(bulk_index: dict, bulk_type: str) -> tuple[str, bool]:
+    """Return (download_url, is_gzipped_jsonl) for a Scryfall bulk-data entry.
+
+    Scryfall used to expose an uncompressed `download_uri` (plain JSON array).
+    That field has been replaced by `jsonl_download_uri` (gzip-compressed JSONL).
+    Prefer the uncompressed form when present for backwards compatibility.
+    """
+    for entry in bulk_index.get("data", []):
+        if entry.get("type") != bulk_type:
+            continue
+        if "download_uri" in entry:
+            return entry["download_uri"], False
+        if "jsonl_download_uri" in entry:
+            return entry["jsonl_download_uri"], True
+        raise RuntimeError(f"Scryfall bulk-data entry '{bulk_type}' has no known download field")
+
+    raise RuntimeError(f"Could not find {bulk_type} entry in Scryfall bulk-data index")
+
+
+def _download_bulk_json(download_url: str, is_gzipped_jsonl: bool, dest: Path, size_hint: str) -> Path:
+    print(f"  Downloading from Scryfall ({size_hint})...")
+    with httpx.Client(timeout=600, follow_redirects=True) as client:
+        with client.stream("GET", download_url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", 0))
+            downloaded = 0
+            raw = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                raw.extend(chunk)
+                downloaded += len(chunk)
+                if total:
+                    pct = downloaded / total * 100
+                    print(f"\r  {pct:.1f}%", end="", flush=True)
+    print()
+
+    if is_gzipped_jsonl:
+        print("  Decompressing JSONL...")
+        text = gzip.decompress(bytes(raw)).decode("utf-8")
+        cards = [json.loads(line) for line in text.splitlines() if line.strip()]
+        with open(dest, "w", encoding="utf-8") as f:
+            json.dump(cards, f)
+    else:
+        with open(dest, "wb") as f:
+            f.write(raw)
+
+    return dest
 
 
 def download_bulk_data(force_refresh: bool = False) -> Path:
@@ -24,30 +73,8 @@ def download_bulk_data(force_refresh: bool = False) -> Path:
         resp.raise_for_status()
         bulk_index = resp.json()
 
-    download_url = None
-    for entry in bulk_index.get("data", []):
-        if entry.get("type") == "oracle_cards":
-            download_url = entry["download_uri"]
-            break
-
-    if not download_url:
-        raise RuntimeError("Could not find oracle_cards entry in Scryfall bulk-data index")
-
-    print("  Downloading oracle cards from Scryfall (~120MB)...")
-    with httpx.Client(timeout=300, follow_redirects=True) as client:
-        with client.stream("GET", download_url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length", 0))
-            downloaded = 0
-            with open(SCRYFALL_BULK_JSON, "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total:
-                        pct = downloaded / total * 100
-                        print(f"\r  {pct:.1f}%", end="", flush=True)
-    print()
-    return SCRYFALL_BULK_JSON
+    download_url, is_gzipped_jsonl = _resolve_bulk_entry(bulk_index, "oracle_cards")
+    return _download_bulk_json(download_url, is_gzipped_jsonl, SCRYFALL_BULK_JSON, "oracle cards, ~120MB")
 
 
 def download_default_cards(force_refresh: bool = False) -> Path:
@@ -66,30 +93,8 @@ def download_default_cards(force_refresh: bool = False) -> Path:
         resp.raise_for_status()
         bulk_index = resp.json()
 
-    download_url = None
-    for entry in bulk_index.get("data", []):
-        if entry.get("type") == "default_cards":
-            download_url = entry["download_uri"]
-            break
-
-    if not download_url:
-        raise RuntimeError("Could not find default_cards entry in Scryfall bulk-data index")
-
-    print("  Downloading default cards from Scryfall (~350 MB)...")
-    with httpx.Client(timeout=600, follow_redirects=True) as client:
-        with client.stream("GET", download_url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length", 0))
-            downloaded = 0
-            with open(SCRYFALL_DEFAULT_CARDS_JSON, "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total:
-                        pct = downloaded / total * 100
-                        print(f"\r  {pct:.1f}%", end="", flush=True)
-    print()
-    return SCRYFALL_DEFAULT_CARDS_JSON
+    download_url, is_gzipped_jsonl = _resolve_bulk_entry(bulk_index, "default_cards")
+    return _download_bulk_json(download_url, is_gzipped_jsonl, SCRYFALL_DEFAULT_CARDS_JSON, "default cards, ~350MB")
 
 
 def load_cards(json_path: Path) -> list[dict]:
